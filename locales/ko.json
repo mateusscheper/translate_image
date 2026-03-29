@@ -71,6 +71,10 @@
   "logs_fieldset": "로그",
   "view_logs": "로그 보기",
 
+  "startup_fieldset": "시작 프로그램",
+  "startup_with_windows": "Windows 시작 시 실행",
+  "startup_saved": "시작 프로그램 설정이 저장되었습니다.",
+
   "history_title": "번역 기록",
   "no_history": "기록에 번역이 없습니다.",
   "open_image": "이미지 열기",

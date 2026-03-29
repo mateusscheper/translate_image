@@ -71,6 +71,10 @@
   "logs_fieldset": "Dzienniki",
   "view_logs": "Zobacz dzienniki",
 
+  "startup_fieldset": "Autostart",
+  "startup_with_windows": "Uruchom z Windows",
+  "startup_saved": "Ustawienie autostartu zapisane.",
+
   "history_title": "Historia tłumaczeń",
   "no_history": "Brak tłumaczeń w historii.",
   "open_image": "Otwórz obraz",

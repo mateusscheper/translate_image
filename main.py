@@ -7,6 +7,7 @@ import time
 import tempfile
 import threading
 import logging
+import winreg
 import tkinter as tk
 from tkinter import simpledialog, messagebox, ttk
 from datetime import datetime
@@ -92,6 +93,7 @@ config = {
     "max_history": 2000,
     "user_lang": DEFAULT_USER_LANG,
     "target_lang": DEFAULT_TARGET_LANG,
+    "startup_with_windows": True,
 }
 
 last_translation = {"text": None}
@@ -120,6 +122,36 @@ def save_config():
     path = get_config_path()
     with open(path, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2, ensure_ascii=False)
+
+
+STARTUP_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_APP_NAME = "TranslateScreenshot"
+
+
+def get_exe_path() -> str:
+    if getattr(sys, "frozen", False):
+        return sys.executable
+    return os.path.abspath(sys.argv[0])
+
+
+def set_startup_registry(enable: bool):
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_KEY, 0, winreg.KEY_SET_VALUE)
+        if enable:
+            winreg.SetValueEx(key, STARTUP_APP_NAME, 0, winreg.REG_SZ, f'"{get_exe_path()}"')
+        else:
+            try:
+                winreg.DeleteValue(key, STARTUP_APP_NAME)
+            except FileNotFoundError:
+                pass
+        winreg.CloseKey(key)
+    except OSError as e:
+        log.error(f"Failed to update startup registry: {e}")
+
+
+def sync_startup_with_config():
+    enable = config.get("startup_with_windows", True)
+    set_startup_registry(enable)
 
 
 def get_images_dir() -> str:
@@ -884,6 +916,23 @@ def show_config_window():
 
     tk.Button(log_row, text=t("view_logs"), command=open_log_file, font=FONT).pack(side=tk.RIGHT, padx=(10, 0))
 
+    fs_startup = tk.LabelFrame(win, text=t("startup_fieldset"), font=FONT_BOLD)
+    fs_startup.pack(fill=tk.X, **PAD)
+
+    startup_var = tk.BooleanVar(value=config.get("startup_with_windows", True))
+
+    startup_row = tk.Frame(fs_startup)
+    startup_row.pack(padx=10, pady=10, fill=tk.X)
+    tk.Checkbutton(startup_row, text=t("startup_with_windows"), variable=startup_var, font=FONT).pack(side=tk.LEFT)
+
+    def save_startup():
+        config["startup_with_windows"] = startup_var.get()
+        save_config()
+        sync_startup_with_config()
+        messagebox.showinfo(t("success"), t("startup_saved"), parent=win)
+
+    tk.Button(startup_row, text=t("save"), command=save_startup, font=FONT).pack(side=tk.RIGHT)
+
     win.update_idletasks()
     w, h = win.winfo_width(), win.winfo_height()
     x = (win.winfo_screenwidth() - w) // 2
@@ -1030,6 +1079,7 @@ def setup_tray():
     log.info(f"Starting Translate Screenshot. Logs at: {LOG_FILE}")
     load_config()
     load_locale(config.get("user_lang", DEFAULT_USER_LANG))
+    sync_startup_with_config()
     log.info(f"Config loaded. Provider: {config.get('provider')}, Model: {config.get('model')}, Language: {config.get('user_lang')}")
     ensure_api_key()
 

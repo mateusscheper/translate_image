@@ -71,6 +71,10 @@
   "logs_fieldset": "ログ",
   "view_logs": "ログを表示",
 
+  "startup_fieldset": "スタートアップ",
+  "startup_with_windows": "Windowsと一緒に起動",
+  "startup_saved": "スタートアップ設定を保存しました。",
+
   "history_title": "翻訳履歴",
   "no_history": "履歴に翻訳がありません。",
   "open_image": "画像を開く",

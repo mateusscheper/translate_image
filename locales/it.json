@@ -71,6 +71,10 @@
   "logs_fieldset": "Registri",
   "view_logs": "Visualizza Registri",
 
+  "startup_fieldset": "Avvio",
+  "startup_with_windows": "Avvia con Windows",
+  "startup_saved": "Impostazione di avvio salvata.",
+
   "history_title": "Cronologia delle Traduzioni",
   "no_history": "Nessuna traduzione nella cronologia.",
   "open_image": "Apri Immagine",

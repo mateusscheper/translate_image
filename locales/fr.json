@@ -71,6 +71,10 @@
   "logs_fieldset": "Journaux",
   "view_logs": "Voir les journaux",
 
+  "startup_fieldset": "Démarrage",
+  "startup_with_windows": "Démarrer avec Windows",
+  "startup_saved": "Paramètre de démarrage enregistré.",
+
   "history_title": "Historique des traductions",
   "no_history": "Aucune traduction dans l'historique.",
   "open_image": "Ouvrir l'image",

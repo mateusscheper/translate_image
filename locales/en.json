@@ -71,6 +71,10 @@
   "logs_fieldset": "Logs",
   "view_logs": "View Logs",
 
+  "startup_fieldset": "Startup",
+  "startup_with_windows": "Start with Windows",
+  "startup_saved": "Startup setting saved.",
+
   "history_title": "Translation History",
   "no_history": "No translations in history.",
   "open_image": "Open Image",

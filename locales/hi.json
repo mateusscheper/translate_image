@@ -71,6 +71,10 @@
   "logs_fieldset": "लॉग",
   "view_logs": "लॉग देखें",
 
+  "startup_fieldset": "स्टार्टअप",
+  "startup_with_windows": "Windows के साथ शुरू करें",
+  "startup_saved": "स्टार्टअप सेटिंग सहेजी गई।",
+
   "history_title": "अनुवाद इतिहास",
   "no_history": "इतिहास में कोई अनुवाद नहीं।",
   "open_image": "छवि खोलें",

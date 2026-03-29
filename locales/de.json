@@ -71,6 +71,10 @@
   "logs_fieldset": "Protokolle",
   "view_logs": "Protokolle anzeigen",
 
+  "startup_fieldset": "Autostart",
+  "startup_with_windows": "Mit Windows starten",
+  "startup_saved": "Autostart-Einstellung gespeichert.",
+
   "history_title": "Übersetzungsverlauf",
   "no_history": "Keine Übersetzungen im Verlauf.",
   "open_image": "Bild öffnen",

@@ -71,6 +71,10 @@
   "logs_fieldset": "Log",
   "view_logs": "Lihat Log",
 
+  "startup_fieldset": "Mulai Otomatis",
+  "startup_with_windows": "Mulai dengan Windows",
+  "startup_saved": "Pengaturan mulai otomatis disimpan.",
+
   "history_title": "Riwayat Terjemahan",
   "no_history": "Tidak ada terjemahan dalam riwayat.",
   "open_image": "Buka Gambar",

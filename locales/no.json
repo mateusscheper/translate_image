@@ -71,6 +71,10 @@
   "logs_fieldset": "Logger",
   "view_logs": "Vis logger",
 
+  "startup_fieldset": "Oppstart",
+  "startup_with_windows": "Start med Windows",
+  "startup_saved": "Oppstartsinnstilling lagret.",
+
   "history_title": "Oversettelseshistorikk",
   "no_history": "Ingen oversettelser i historikken.",
   "open_image": "Åpne bilde",

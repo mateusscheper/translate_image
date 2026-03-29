@@ -71,6 +71,10 @@
   "logs_fieldset": "Nhật ký",
   "view_logs": "Xem nhật ký",
 
+  "startup_fieldset": "Khởi động",
+  "startup_with_windows": "Khởi động cùng Windows",
+  "startup_saved": "Đã lưu cài đặt khởi động.",
+
   "history_title": "Lịch sử dịch",
   "no_history": "Không có bản dịch trong lịch sử.",
   "open_image": "Mở hình ảnh",

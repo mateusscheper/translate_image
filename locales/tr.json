@@ -71,6 +71,10 @@
   "logs_fieldset": "Günlükler",
   "view_logs": "Günlükleri Görüntüle",
 
+  "startup_fieldset": "Başlangıç",
+  "startup_with_windows": "Windows ile başlat",
+  "startup_saved": "Başlangıç ayarı kaydedildi.",
+
   "history_title": "Çeviri Geçmişi",
   "no_history": "Geçmişte çeviri bulunmuyor.",
   "open_image": "Görseli Aç",

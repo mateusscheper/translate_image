@@ -71,6 +71,10 @@
   "logs_fieldset": "Журналы",
   "view_logs": "Просмотр журналов",
 
+  "startup_fieldset": "Автозапуск",
+  "startup_with_windows": "Запускать с Windows",
+  "startup_saved": "Настройка автозапуска сохранена.",
+
   "history_title": "История переводов",
   "no_history": "В истории нет переводов.",
   "open_image": "Открыть изображение",
