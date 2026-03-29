@@ -1,0 +1,8 @@
+keyboard
+Pillow
+langchain
+langchain-core
+langchain-openai
+pystray
+winotify
+pyinstaller

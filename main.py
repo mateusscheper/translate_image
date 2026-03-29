@@ -1,0 +1,1059 @@
+import subprocess
+import sys
+import json
+import base64
+import os
+import time
+import tempfile
+import threading
+import logging
+import tkinter as tk
+from tkinter import simpledialog, messagebox, ttk
+from datetime import datetime
+import keyboard
+from PIL import Image, ImageDraw, ImageGrab
+from langchain_openai import ChatOpenAI
+from langchain_core.messages import HumanMessage
+import pystray
+from winotify import Notification
+
+
+DEFAULT_HOTKEY = "ctrl+shift+t"
+DEFAULT_MODEL = "gpt-5-mini"
+DEFAULT_PROVIDER = "openai"
+
+LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "TranslateScreenshot")
+os.makedirs(LOG_DIR, exist_ok=True)
+LOG_FILE = os.path.join(LOG_DIR, "app.log")
+
+logging.basicConfig(
+    filename=LOG_FILE,
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+    encoding="utf-8",
+)
+log = logging.getLogger("TranslateScreenshot")
+
+PROVIDERS = {
+    "openai": "OpenAI",
+}
+
+LANGUAGES = {
+    "de": "Deutsch (Alemão)", "zh": "中文 (Chinês)", "ko": "한국어 (Coreano)",
+    "es": "Español (Espanhol)", "fr": "Français (Francês)", "hi": "हिन्दी (Hindi)",
+    "id": "Bahasa Indonesia (Indonésio)", "en": "English (Inglês)", "it": "Italiano",
+    "ja": "日本語 (Japonês)", "no": "Norsk (Norueguês)", "pl": "Polski (Polonês)",
+    "pt-br": "Português (Brasil)", "pt": "Português (Portugal)", "ru": "Русский (Russo)",
+    "tr": "Türkçe (Turco)", "uk": "Українська (Ucraniano)", "vi": "Tiếng Việt (Vietnamita)",
+}
+
+DEFAULT_USER_LANG = "en"
+DEFAULT_TARGET_LANG = "pt-br"
+
+_strings = {}
+
+
+def get_locales_dir() -> str:
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, "locales")
+
+
+def load_locale(lang_code: str):
+    global _strings
+    path = os.path.join(get_locales_dir(), f"{lang_code}.json")
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            _strings = json.load(f)
+    else:
+        fallback = os.path.join(get_locales_dir(), "en.json")
+        if os.path.exists(fallback):
+            with open(fallback, "r", encoding="utf-8") as f:
+                _strings = json.load(f)
+
+
+def t(key: str, **kwargs) -> str:
+    val = _strings.get(key, key)
+    if kwargs:
+        val = val.format(**kwargs)
+    return val
+
+
+def build_prompt() -> str:
+    target = LANGUAGES.get(config.get("target_lang", DEFAULT_TARGET_LANG), "Português (Brasil)")
+    return t("prompt_template", language=target)
+
+
+config = {
+    "provider": DEFAULT_PROVIDER,
+    "openai_api_key": "",
+    "hotkey": DEFAULT_HOTKEY,
+    "model": DEFAULT_MODEL,
+    "max_history": 2000,
+    "user_lang": DEFAULT_USER_LANG,
+    "target_lang": DEFAULT_TARGET_LANG,
+}
+
+last_translation = {"text": None}
+
+
+def get_app_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def get_config_path() -> str:
+    return os.path.join(get_app_dir(), ".config")
+
+
+def load_config():
+    global config
+    path = get_config_path()
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        config.update(saved)
+
+
+def save_config():
+    path = get_config_path()
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2, ensure_ascii=False)
+
+
+def get_images_dir() -> str:
+    d = os.path.join(get_app_dir(), ".images")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def get_history_path() -> str:
+    return os.path.join(get_app_dir(), ".history")
+
+
+def load_history() -> list:
+    path = get_history_path()
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return []
+
+
+def save_history_entry(image_filename: str, translation: str):
+    max_h = config.get("max_history", 2000)
+    if max_h == 0:
+        return
+
+    history = load_history()
+    history.append({
+        "timestamp": datetime.now().isoformat(),
+        "image": image_filename,
+        "translation": translation,
+    })
+
+    if max_h > 0 and len(history) > max_h:
+        removed = history[:len(history) - max_h]
+        history = history[-max_h:]
+        for entry in removed:
+            img_path = os.path.join(get_images_dir(), entry.get("image", ""))
+            try:
+                if os.path.exists(img_path):
+                    os.unlink(img_path)
+            except OSError:
+                pass
+
+    with open(get_history_path(), "w", encoding="utf-8") as f:
+        json.dump(history, f, indent=2, ensure_ascii=False)
+
+
+def clear_history():
+    images_dir = get_images_dir()
+    for f in os.listdir(images_dir):
+        try:
+            os.unlink(os.path.join(images_dir, f))
+        except OSError:
+            pass
+    path = get_history_path()
+    if os.path.exists(path):
+        os.unlink(path)
+
+
+def get_icon_path() -> str:
+    base = getattr(sys, "_MEIPASS", get_app_dir())
+    return os.path.join(base, "favicon.png")
+
+
+def load_app_icon() -> Image.Image:
+    icon_path = get_icon_path()
+    if os.path.exists(icon_path):
+        return Image.open(icon_path)
+    img = Image.new("RGB", (64, 64), color=(30, 120, 220))
+    draw = ImageDraw.Draw(img)
+    draw.text((20, 12), "T", fill="white")
+    return img
+
+
+def set_window_icon(win):
+    icon_path = get_icon_path()
+    if os.path.exists(icon_path):
+        try:
+            icon = tk.PhotoImage(file=icon_path)
+            win.iconphoto(True, icon)
+            win._icon_ref = icon
+        except Exception:
+            pass
+
+
+def create_tray_icon() -> Image.Image:
+    return load_app_icon()
+
+
+def show_notification(title: str, message: str):
+    try:
+        toast = Notification(
+            app_id="Translate Screenshot",
+            title=title,
+            msg=message[:200],
+        )
+        toast.show()
+        log.info(f"Notification sent: {title}")
+    except Exception as e:
+        log.error(f"Failed to show notification: {e}")
+
+
+def show_last_translation_popup():
+    text = last_translation.get("text")
+    history = load_history()
+
+    win = tk.Tk()
+    win.overrideredirect(True)
+    win.attributes("-topmost", True)
+
+    FONT = ("Segoe UI", 10)
+    FONT_SMALL = ("Segoe UI", 9)
+
+    frame = tk.Frame(win, bg="white", highlightbackground="#ccc", highlightthickness=1)
+    frame.pack(fill=tk.BOTH, expand=True)
+
+    if text:
+        tk.Label(frame, text=t("last_translation"), font=("Segoe UI", 10, "bold"), bg="white").pack(
+            padx=15, pady=(10, 5), anchor=tk.W
+        )
+        text_widget = tk.Text(
+            frame, height=6, width=45, wrap=tk.WORD, font=FONT,
+            bg="white", relief=tk.FLAT, borderwidth=0,
+        )
+        text_widget.insert("1.0", text)
+        text_widget.config(state=tk.DISABLED)
+        text_widget.pack(padx=15, pady=(0, 5), fill=tk.BOTH)
+
+        def copy_text():
+            _copy_to_clipboard(text)
+            win.destroy()
+
+        tk.Button(frame, text=t("copy"), command=copy_text, font=FONT_SMALL).pack(pady=(0, 10))
+    else:
+        tk.Label(
+            frame, text=t("no_recent_translation"),
+            font=("Segoe UI", 11, "bold"), bg="white",
+        ).pack(padx=15, pady=(15, 5))
+
+        if history:
+            def open_history():
+                win.destroy()
+                threading.Thread(target=show_history, daemon=True).start()
+            tk.Button(frame, text=t("view_history"), command=open_history, font=FONT_SMALL).pack(pady=(0, 10))
+        else:
+            def do_capture():
+                win.destroy()
+                on_hotkey()
+            tk.Button(frame, text=t("capture_now"), command=do_capture, font=FONT_SMALL).pack(pady=(0, 10))
+
+    win.update_idletasks()
+    ww = win.winfo_width()
+    wh = win.winfo_height()
+    sx = win.winfo_screenwidth() - ww - 10
+    sy = win.winfo_screenheight() - wh - 50
+    win.geometry(f"+{sx}+{sy}")
+
+    def close_popup(event=None):
+        try:
+            win.destroy()
+        except Exception:
+            pass
+
+    win.bind("<Escape>", close_popup)
+    win.bind("<FocusOut>", lambda e: win.after(100, lambda: close_popup() if not win.focus_get() else None))
+
+    win.mainloop()
+
+
+def _copy_to_clipboard(text: str):
+    safe = text.replace("'", "''")
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", f"Set-Clipboard -Value '{safe}'"],
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            log.error(f"Clipboard failed (exit {result.returncode}). stderr: {result.stderr.strip()}")
+        else:
+            log.info("Text copied to clipboard.")
+    except Exception as e:
+        log.error(f"Failed to copy to clipboard: {e}")
+
+
+def show_history():
+    history = load_history()
+
+    win = tk.Tk()
+    win.title(t("history_title"))
+    win.attributes("-topmost", True)
+    set_window_icon(win)
+    win.geometry("750x550")
+
+    win.bind("<Escape>", lambda e: win.destroy())
+    win.bind("<FocusOut>", lambda e: win.after(100, lambda: win.destroy() if not win.focus_get() else None))
+
+    if not history:
+        tk.Label(win, text=t("no_history"), font=("Segoe UI", 12)).pack(pady=20)
+        win.mainloop()
+        return
+
+    FONT = ("Segoe UI", 10)
+
+    list_frame = tk.Frame(win)
+    list_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+    scrollbar = tk.Scrollbar(list_frame)
+    scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+    canvas = tk.Canvas(list_frame, yscrollcommand=scrollbar.set)
+    canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    scrollbar.config(command=canvas.yview)
+
+    inner_frame = tk.Frame(canvas)
+    canvas.create_window((0, 0), window=inner_frame, anchor=tk.NW)
+
+    selected_idx = [None]
+
+    def on_item_click(idx):
+        selected_idx[0] = idx
+        entry = history[len(history) - 1 - idx]
+        detail_text.config(state=tk.NORMAL)
+        detail_text.delete("1.0", tk.END)
+        detail_text.insert("1.0", entry.get("translation", ""))
+        detail_text.config(state=tk.DISABLED)
+
+    def copy_item(idx):
+        entry = history[len(history) - 1 - idx]
+        _copy_to_clipboard(entry.get("translation", ""))
+
+    for i, entry in enumerate(reversed(history)):
+        ts = entry.get("timestamp", "")[:19].replace("T", " ")
+        preview = entry.get("translation", "")[:70].replace("\n", " ")
+
+        row = tk.Frame(inner_frame)
+        row.pack(fill=tk.X, padx=2, pady=1)
+
+        lbl = tk.Label(row, text=f"[{ts}] {preview}", font=FONT, anchor=tk.W, cursor="hand2")
+        lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        lbl.bind("<Button-1>", lambda e, idx=i: on_item_click(idx))
+
+        cp_btn = tk.Button(row, text="📋", font=("Segoe UI", 9), relief=tk.FLAT, cursor="hand2",
+                           command=lambda idx=i: copy_item(idx))
+        cp_btn.pack(side=tk.RIGHT, padx=(5, 0))
+
+    inner_frame.update_idletasks()
+    canvas.config(scrollregion=canvas.bbox("all"))
+
+    detail_frame = tk.Frame(win)
+    detail_frame.pack(fill=tk.BOTH, padx=10, pady=(0, 5))
+
+    detail_text = tk.Text(detail_frame, height=8, wrap=tk.WORD, font=FONT, state=tk.DISABLED)
+    detail_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+    def copy_detail():
+        content = detail_text.get("1.0", tk.END).strip()
+        if content:
+            _copy_to_clipboard(content)
+
+    copy_detail_btn = tk.Button(detail_frame, text=f"📋 {t('copy')}", font=("Segoe UI", 9), command=copy_detail)
+    copy_detail_btn.pack(side=tk.RIGHT, anchor=tk.SE, padx=(5, 0), pady=(0, 5))
+
+    btn_frame = tk.Frame(win)
+    btn_frame.pack(pady=(0, 10))
+
+    def open_image():
+        if selected_idx[0] is None:
+            return
+        idx = len(history) - 1 - selected_idx[0]
+        img_path = os.path.join(get_images_dir(), history[idx].get("image", ""))
+        if os.path.exists(img_path):
+            os.startfile(img_path)
+
+    tk.Button(btn_frame, text=t("open_image"), command=open_image, font=FONT).pack(side=tk.LEFT, padx=5)
+    tk.Button(btn_frame, text=t("close"), command=win.destroy, font=FONT).pack(side=tk.LEFT, padx=5)
+
+    win.mainloop()
+
+
+def prompt_api_key_on_error(error_detail: str) -> str | None:
+    win = tk.Tk()
+    win.title(t("api_error_title"))
+    win.attributes("-topmost", True)
+    set_window_icon(win)
+    win.resizable(False, False)
+
+    FONT = ("Segoe UI", 10)
+    FONT_SMALL = ("Segoe UI", 9)
+
+    tk.Label(win, text=t("api_error_header"), font=("Segoe UI", 12, "bold"), fg="red").pack(padx=20, pady=(15, 5))
+
+    error_frame = tk.Frame(win)
+    error_frame.pack(padx=20, pady=(0, 10), fill=tk.BOTH)
+    error_text = tk.Text(error_frame, height=6, wrap=tk.WORD, font=FONT_SMALL, fg="#333")
+    error_text.insert("1.0", error_detail)
+    error_text.config(state=tk.DISABLED)
+    error_text.pack(fill=tk.BOTH)
+
+    tk.Label(win, text=t("api_error_hint"), font=FONT, wraplength=420).pack(padx=20, pady=(0, 5))
+
+    api_row = tk.Frame(win)
+    api_row.pack(padx=20, fill=tk.X)
+    tk.Label(api_row, text=t("new_key"), font=FONT).pack(side=tk.LEFT)
+    api_var = tk.StringVar()
+    tk.Entry(api_row, textvariable=api_var, show="*", width=40, font=FONT).pack(side=tk.LEFT, padx=(5, 0))
+
+    result = {"key": None}
+
+    def on_retry():
+        val = api_var.get().strip()
+        if val:
+            config["openai_api_key"] = val
+            save_config()
+            result["key"] = val
+        win.destroy()
+
+    btn_frame = tk.Frame(win)
+    btn_frame.pack(pady=(10, 15))
+    tk.Button(btn_frame, text=t("retry"), command=on_retry, font=FONT).pack(side=tk.LEFT, padx=5)
+    tk.Button(btn_frame, text=t("close"), command=win.destroy, font=FONT).pack(side=tk.LEFT, padx=5)
+
+    win.update_idletasks()
+    w, h = win.winfo_width(), win.winfo_height()
+    x = (win.winfo_screenwidth() - w) // 2
+    y = (win.winfo_screenheight() - h) // 2
+    win.geometry(f"+{x}+{y}")
+
+    win.mainloop()
+    return result["key"]
+
+
+def show_first_run_config() -> str | None:
+    win = tk.Tk()
+    win.title(t("first_run_title"))
+    win.attributes("-topmost", True)
+    set_window_icon(win)
+    win.resizable(False, False)
+
+    FONT = ("Segoe UI", 10)
+    FONT_SMALL = ("Segoe UI", 9)
+
+    tk.Label(win, text=t("first_run_welcome"), font=("Segoe UI", 14, "bold")).pack(padx=30, pady=(20, 2))
+    tk.Label(win, text=t("first_run_desc"), font=FONT, fg="gray", wraplength=420).pack(padx=30, pady=(0, 15))
+
+    prov_frame = tk.Frame(win)
+    prov_frame.pack(padx=20, fill=tk.X)
+    tk.Label(prov_frame, text=t("provider"), font=FONT).pack(side=tk.LEFT)
+    provider_labels = list(PROVIDERS.values())
+    display_var = tk.StringVar(value=PROVIDERS.get(config.get("provider", DEFAULT_PROVIDER), provider_labels[0]))
+    provider_var = tk.StringVar(value=config.get("provider", DEFAULT_PROVIDER))
+
+    def on_prov(*_):
+        for k, v in PROVIDERS.items():
+            if v == display_var.get():
+                provider_var.set(k)
+                break
+
+    display_var.trace_add("write", on_prov)
+    ttk.Combobox(prov_frame, textvariable=display_var, values=provider_labels, state="readonly", width=20).pack(side=tk.LEFT, padx=(5, 0))
+
+    tk.Label(win, text=t("api_key"), font=FONT).pack(padx=20, pady=(10, 0), anchor=tk.W)
+    api_var = tk.StringVar()
+    tk.Entry(win, textvariable=api_var, show="*", width=55, font=FONT).pack(padx=20, pady=(0, 5))
+
+    tk.Label(win, text=t("ai_model"), font=FONT).pack(padx=20, pady=(5, 0), anchor=tk.W)
+    model_var = tk.StringVar(value=config.get("model", DEFAULT_MODEL))
+    tk.Entry(win, textvariable=model_var, width=55, font=FONT).pack(padx=20, pady=(0, 2))
+    tk.Label(win, text=t("model_warning"), font=FONT_SMALL, fg="gray", wraplength=420).pack(padx=20, pady=(0, 10))
+
+    result = {"key": None}
+
+    def on_save():
+        val = api_var.get().strip()
+        if val:
+            config["provider"] = provider_var.get()
+            config["openai_api_key"] = val
+            m = model_var.get().strip()
+            if m:
+                config["model"] = m
+            save_config()
+            result["key"] = val
+        win.destroy()
+
+    tk.Button(win, text=t("save_and_start"), command=on_save, font=FONT).pack(pady=(0, 20))
+
+    win.update_idletasks()
+    w, h = win.winfo_width(), win.winfo_height()
+    x = (win.winfo_screenwidth() - w) // 2
+    y = (win.winfo_screenheight() - h) // 2
+    win.geometry(f"+{x}+{y}")
+
+    win.mainloop()
+    return result["key"]
+
+
+def show_tutorial():
+    steps = [
+        {"title": t("tutorial_step1_title"), "text": t("tutorial_step1_text")},
+        {"title": t("tutorial_step2_title"), "text": t("tutorial_step2_text")},
+        {"title": t("tutorial_step3_title"), "text": t("tutorial_step3_text")},
+        {"title": t("tutorial_step4_title"), "text": t("tutorial_step4_text")},
+        {"title": t("tutorial_step5_title"), "text": t("tutorial_step5_text")},
+    ]
+
+    result = {"completed": False}
+
+    win = tk.Tk()
+    win.title(t("tutorial_title"))
+    win.attributes("-topmost", True)
+    set_window_icon(win)
+    win.resizable(False, False)
+
+    FONT = ("Segoe UI", 10)
+    current_step = [0]
+
+    title_label = tk.Label(win, text="", font=("Segoe UI", 14, "bold"))
+    title_label.pack(padx=30, pady=(25, 5))
+
+    text_label = tk.Label(win, text="", font=FONT, wraplength=420, justify=tk.LEFT)
+    text_label.pack(padx=30, pady=(0, 10), fill=tk.X)
+
+    step_label = tk.Label(win, text="", font=("Segoe UI", 9), fg="gray")
+    step_label.pack(pady=(0, 10))
+
+    nav_frame = tk.Frame(win)
+    nav_frame.pack(fill=tk.X, padx=20, pady=(0, 20))
+
+    btn_skip = tk.Button(nav_frame, text=t("skip_tutorial"), font=FONT)
+    btn_skip.pack(side=tk.LEFT)
+
+    btn_next = tk.Button(nav_frame, text=t("next"), font=FONT)
+    btn_next.pack(side=tk.RIGHT)
+
+    btn_back = tk.Button(nav_frame, text=t("back"), font=FONT)
+    btn_back.pack(side=tk.RIGHT, padx=(0, 5))
+
+    def update_view():
+        idx = current_step[0]
+        title_label.config(text=steps[idx]["title"])
+        text_label.config(text=steps[idx]["text"])
+        step_label.config(text=t("step_x_of_y", current=idx + 1, total=len(steps)))
+        btn_back.config(state=tk.NORMAL if idx > 0 else tk.DISABLED)
+        btn_next.config(text=t("finish") if idx == len(steps) - 1 else t("next"))
+
+    def on_next():
+        if current_step[0] >= len(steps) - 1:
+            result["completed"] = True
+            win.destroy()
+        else:
+            current_step[0] += 1
+            update_view()
+
+    def on_back():
+        if current_step[0] > 0:
+            current_step[0] -= 1
+            update_view()
+
+    btn_next.config(command=on_next)
+    btn_back.config(command=on_back)
+    btn_skip.config(command=win.destroy)
+
+    update_view()
+
+    win.update_idletasks()
+    w, h = win.winfo_width(), win.winfo_height()
+    x = (win.winfo_screenwidth() - w) // 2
+    y = (win.winfo_screenheight() - h) // 2
+    win.geometry(f"+{x}+{y}")
+
+    win.mainloop()
+    return result["completed"]
+
+
+def show_language_selection():
+    load_locale(DEFAULT_USER_LANG)
+
+    win = tk.Tk()
+    win.title("Translate Screenshot")
+    win.attributes("-topmost", True)
+    set_window_icon(win)
+    win.resizable(False, False)
+
+    FONT = ("Segoe UI", 10)
+
+    tk.Label(win, text=t("select_languages_title"), font=("Segoe UI", 14, "bold")).pack(padx=30, pady=(20, 2))
+    tk.Label(win, text=t("select_languages_desc"), font=FONT, fg="gray").pack(padx=30, pady=(0, 15))
+
+    lang_labels = list(LANGUAGES.values())
+
+    tk.Label(win, text=t("your_language"), font=FONT).pack(padx=20, anchor=tk.W)
+    user_var = tk.StringVar(value=LANGUAGES.get(DEFAULT_USER_LANG))
+    user_combo = ttk.Combobox(win, textvariable=user_var, values=lang_labels, state="readonly", width=40)
+    user_combo.pack(padx=20, pady=(0, 10))
+
+    tk.Label(win, text=t("translate_to"), font=FONT).pack(padx=20, anchor=tk.W)
+    target_var = tk.StringVar(value=LANGUAGES.get(DEFAULT_TARGET_LANG))
+    target_combo = ttk.Combobox(win, textvariable=target_var, values=lang_labels, state="readonly", width=40)
+    target_combo.pack(padx=20, pady=(0, 10))
+
+    error_label = tk.Label(win, text="", font=("Segoe UI", 9), fg="red")
+    error_label.pack(padx=20)
+
+    def on_save():
+        if user_var.get() == target_var.get():
+            error_label.config(text=t("languages_must_differ"))
+            return
+        for k, v in LANGUAGES.items():
+            if v == user_var.get():
+                config["user_lang"] = k
+            if v == target_var.get():
+                config["target_lang"] = k
+        save_config()
+        load_locale(config["user_lang"])
+        win.destroy()
+
+    tk.Button(win, text=t("continue"), command=on_save, font=FONT).pack(pady=(5, 20))
+
+    win.update_idletasks()
+    w, h = win.winfo_width(), win.winfo_height()
+    x = (win.winfo_screenwidth() - w) // 2
+    y = (win.winfo_screenheight() - h) // 2
+    win.geometry(f"+{x}+{y}")
+
+    win.mainloop()
+
+
+def ensure_api_key() -> str:
+    key = config.get("openai_api_key", "").strip()
+    if key:
+        return key
+
+    show_language_selection()
+    show_tutorial()
+
+    key_result = show_first_run_config()
+    if not key_result:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror(t("error"), t("api_key_required"))
+        root.destroy()
+        sys.exit(1)
+    return key_result
+
+
+def show_config_window():
+    win = tk.Tk()
+    win.title(t("config_title"))
+    win.attributes("-topmost", True)
+    set_window_icon(win)
+    win.resizable(False, False)
+
+    PAD = {"padx": 15, "pady": (10, 5)}
+    FONT = ("Segoe UI", 10)
+    FONT_BOLD = ("Segoe UI", 10, "bold")
+    FONT_SMALL = ("Segoe UI", 9)
+
+    def mask_api_key(key: str) -> str:
+        if not key:
+            return ""
+        prefix = ""
+        rest = key
+        if key.startswith("sk-proj-"):
+            prefix = "sk-proj-"
+            rest = key[8:]
+        if len(rest) <= 5:
+            return prefix + rest
+        return prefix + "*" * (len(rest) - 5) + rest[-5:]
+
+    fs_api = tk.LabelFrame(win, text=t("provider_and_api"), font=FONT_BOLD)
+    fs_api.pack(fill=tk.X, **PAD)
+
+    provider_row = tk.Frame(fs_api)
+    provider_row.pack(padx=10, pady=(10, 5), fill=tk.X)
+    tk.Label(provider_row, text=t("provider"), font=FONT).pack(side=tk.LEFT)
+    provider_var = tk.StringVar(value=config.get("provider", DEFAULT_PROVIDER))
+    provider_labels = list(PROVIDERS.values())
+    display_var = tk.StringVar(value=PROVIDERS.get(provider_var.get(), provider_labels[0]))
+
+    def on_provider_change(*_):
+        for k, v in PROVIDERS.items():
+            if v == display_var.get():
+                provider_var.set(k)
+                break
+
+    display_var.trace_add("write", on_provider_change)
+    provider_combo = ttk.Combobox(provider_row, textvariable=display_var, values=provider_labels, state="readonly", width=20)
+    provider_combo.pack(side=tk.LEFT, padx=(5, 0))
+
+    api_row = tk.Frame(fs_api)
+    api_row.pack(padx=10, pady=(5, 5), fill=tk.X)
+    tk.Label(api_row, text=t("current_key"), font=FONT).pack(side=tk.LEFT)
+    current_key = config.get("openai_api_key", "")
+    api_var = tk.StringVar(value=mask_api_key(current_key))
+    api_entry = tk.Entry(api_row, textvariable=api_var, width=42, font=FONT)
+    api_entry.pack(side=tk.LEFT, padx=(5, 0))
+
+    def on_api_focus_in(event):
+        if api_var.get() == mask_api_key(config.get("openai_api_key", "")):
+            api_var.set("")
+
+    def on_api_focus_out(event):
+        if not api_var.get().strip():
+            api_var.set(mask_api_key(config.get("openai_api_key", "")))
+
+    api_entry.bind("<FocusIn>", on_api_focus_in)
+    api_entry.bind("<FocusOut>", on_api_focus_out)
+
+    model_frame = tk.Frame(fs_api)
+    model_frame.pack(padx=10, pady=(5, 0), fill=tk.X)
+    tk.Label(model_frame, text=t("model"), font=FONT).pack(side=tk.LEFT)
+    model_var = tk.StringVar(value=config.get("model", DEFAULT_MODEL))
+    tk.Entry(model_frame, textvariable=model_var, width=30, font=FONT).pack(side=tk.LEFT, padx=(5, 0))
+
+    tk.Label(
+        fs_api,
+        text=t("model_warning"),
+        font=FONT_SMALL, fg="gray",
+    ).pack(padx=10, pady=(2, 5))
+
+    def save_api_key():
+        raw_key = api_var.get().strip()
+        model_val = model_var.get().strip()
+        prov_val = provider_var.get()
+        changed = False
+        if prov_val != config.get("provider"):
+            config["provider"] = prov_val
+            changed = True
+        masked_current = mask_api_key(config.get("openai_api_key", ""))
+        if raw_key and raw_key != masked_current:
+            config["openai_api_key"] = raw_key
+            changed = True
+        if model_val and model_val != config.get("model"):
+            config["model"] = model_val
+            changed = True
+        if changed:
+            save_config()
+            api_var.set(mask_api_key(config.get("openai_api_key", "")))
+            messagebox.showinfo(t("success"), t("config_saved"), parent=win)
+
+    tk.Button(fs_api, text=t("save"), command=save_api_key, font=FONT).pack(pady=(0, 10))
+
+    fs_hotkey = tk.LabelFrame(win, text=t("hotkey_fieldset"), font=FONT_BOLD)
+    fs_hotkey.pack(fill=tk.X, **PAD)
+
+    hotkey_row = tk.Frame(fs_hotkey)
+    hotkey_row.pack(padx=10, pady=10, fill=tk.X)
+    current_hk = config.get("hotkey", "")
+    hotkey_display = current_hk.upper() if current_hk else t("no_hotkey")
+    tk.Label(hotkey_row, text=t("current_hotkey", hotkey=hotkey_display), font=FONT).pack(side=tk.LEFT)
+
+    def open_hotkey_modal():
+        modal = tk.Toplevel(win)
+        modal.title(t("change_hotkey_title"))
+        modal.attributes("-topmost", True)
+        set_window_icon(modal)
+        modal.resizable(False, False)
+        modal.geometry("380x180")
+        modal.grab_set()
+
+        modal.update_idletasks()
+        sx = (modal.winfo_screenwidth() - 380) // 2
+        sy = (modal.winfo_screenheight() - 180) // 2
+        modal.geometry(f"+{sx}+{sy}")
+
+        tk.Label(modal, text=t("press_new_hotkey"), font=FONT).pack(pady=(15, 5))
+        modal_hotkey_var = tk.StringVar(value=t("waiting"))
+        tk.Label(modal, textvariable=modal_hotkey_var, font=("Segoe UI", 14, "bold"), fg="#1e78dc").pack(pady=5)
+        tk.Label(modal, text=t("remove_hotkey_hint"), font=FONT_SMALL, fg="gray").pack(pady=(0, 5))
+
+        captured = {"combo": None}
+
+        def on_modal_key(event):
+            key = event.keysym.lower()
+            if key in ("delete", "backspace"):
+                modal_hotkey_var.set(t("no_hotkey"))
+                captured["combo"] = ""
+                return
+            parts = []
+            if event.state & 0x4: parts.append("ctrl")
+            if event.state & 0x1: parts.append("shift")
+            if event.state & 0x20000: parts.append("alt")
+            if key not in ("control_l", "control_r", "shift_l", "shift_r", "alt_l", "alt_r"):
+                parts.append(key)
+            if len(parts) >= 2:
+                combo = "+".join(parts)
+                modal_hotkey_var.set(combo.upper())
+                captured["combo"] = combo
+
+        def save_modal_hotkey():
+            if captured["combo"] is None:
+                modal.destroy()
+                return
+            old = config.get("hotkey", "")
+            if old:
+                try: keyboard.remove_hotkey(on_hotkey)
+                except (KeyError, ValueError): pass
+            config["hotkey"] = captured["combo"]
+            save_config()
+            if captured["combo"]:
+                keyboard.add_hotkey(config["hotkey"], on_hotkey)
+            modal.destroy()
+            new_display = config["hotkey"].upper() if config["hotkey"] else t("no_hotkey")
+            messagebox.showinfo(t("success"), t("hotkey_changed", hotkey=new_display), parent=win)
+
+        modal.bind("<Key>", on_modal_key)
+        tk.Button(modal, text=t("save"), command=save_modal_hotkey, font=FONT).pack(pady=5)
+
+    tk.Button(hotkey_row, text=t("change"), command=open_hotkey_modal, font=FONT).pack(side=tk.RIGHT)
+
+    fs_hist = tk.LabelFrame(win, text=t("history_fieldset"), font=FONT_BOLD)
+    fs_hist.pack(fill=tk.X, **PAD)
+
+    row_frame = tk.Frame(fs_hist)
+    row_frame.pack(padx=10, pady=(10, 0), fill=tk.X)
+    tk.Label(row_frame, text=t("max_items"), font=FONT).pack(side=tk.LEFT)
+    max_var = tk.StringVar(value=str(config.get("max_history", 2000)))
+    tk.Entry(row_frame, textvariable=max_var, width=8, font=FONT).pack(side=tk.LEFT, padx=(5, 10))
+    tk.Label(row_frame, text=t("max_items_hint"), font=FONT_SMALL, fg="gray").pack(side=tk.LEFT)
+
+    def save_max_history():
+        try:
+            val = int(max_var.get().strip())
+        except ValueError:
+            messagebox.showerror(t("error"), t("invalid_number"), parent=win)
+            return
+        if val < -1:
+            messagebox.showerror(t("error"), t("invalid_max_history"), parent=win)
+            return
+        config["max_history"] = val
+        save_config()
+        messagebox.showinfo(t("success"), t("history_config_saved"), parent=win)
+
+    def on_clear_history():
+        if messagebox.askyesno(t("confirm"), t("clear_history_confirm"), parent=win):
+            clear_history()
+            messagebox.showinfo(t("success"), t("history_cleared"), parent=win)
+
+    def on_open_history_files():
+        history_path = get_history_path()
+        if os.path.exists(history_path):
+            os.startfile(history_path)
+        os.startfile(get_images_dir())
+
+    btn_frame = tk.Frame(fs_hist)
+    btn_frame.pack(pady=(5, 10))
+    tk.Button(btn_frame, text=t("save"), command=save_max_history, font=FONT).pack(side=tk.LEFT, padx=5)
+    tk.Button(btn_frame, text=t("clear_history"), command=on_clear_history, font=FONT, fg="red").pack(side=tk.LEFT, padx=5)
+    tk.Button(btn_frame, text=t("view_files"), command=on_open_history_files, font=FONT).pack(side=tk.LEFT, padx=5)
+
+    fs_logs = tk.LabelFrame(win, text=t("logs_fieldset"), font=FONT_BOLD)
+    fs_logs.pack(fill=tk.X, **PAD)
+
+    log_row = tk.Frame(fs_logs)
+    log_row.pack(padx=10, pady=10, fill=tk.X)
+    tk.Label(log_row, text=LOG_FILE, font=FONT_SMALL, fg="gray").pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+    def open_log_file():
+        if os.path.exists(LOG_FILE):
+            os.startfile(LOG_FILE)
+
+    tk.Button(log_row, text=t("view_logs"), command=open_log_file, font=FONT).pack(side=tk.RIGHT, padx=(10, 0))
+
+    win.update_idletasks()
+    w, h = win.winfo_width(), win.winfo_height()
+    x = (win.winfo_screenwidth() - w) // 2
+    y = (win.winfo_screenheight() - h) // 2
+    win.geometry(f"+{x}+{y}")
+
+    win.mainloop()
+
+
+def clear_clipboard():
+    try:
+        result = subprocess.run(
+            ["powershell", "-Command", "Set-Clipboard -Value $null"],
+            capture_output=True,
+            text=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if result.returncode != 0:
+            log.error(f"Clear clipboard failed (exit {result.returncode}). stderr: {result.stderr.strip()}")
+    except Exception as e:
+        log.error(f"Failed to clear clipboard: {e}")
+
+
+def capture_screenshot():
+    clear_clipboard()
+    keyboard.send("windows+shift+s")
+
+    for _ in range(120):
+        time.sleep(0.5)
+        img = ImageGrab.grabclipboard()
+        if img is not None:
+            return img
+    return None
+
+
+def translate_image(image_path: str) -> str:
+    with open(image_path, "rb") as f:
+        image_b64 = base64.b64encode(f.read()).decode("utf-8")
+
+    provider = config.get("provider", DEFAULT_PROVIDER)
+
+    if provider == "openai":
+        llm = ChatOpenAI(
+            model=config["model"],
+            max_tokens=4096,
+            api_key=config["openai_api_key"],
+        )
+    else:
+        return f"Error: provider '{provider}' not supported."
+
+    message = HumanMessage(
+        content=[
+            {"type": "text", "text": build_prompt()},
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{image_b64}"},
+            },
+        ]
+    )
+
+    try:
+        response = llm.invoke([message])
+    except Exception as e:
+        error_detail = str(e)
+        error_lower = error_detail.lower()
+        if "auth" in error_lower or "api key" in error_lower or "401" in error_lower or "invalid" in error_lower:
+            new_key = prompt_api_key_on_error(error_detail)
+            if not new_key:
+                return "Error: API key not provided."
+            if provider == "openai":
+                llm = ChatOpenAI(
+                    model=config["model"],
+                    max_tokens=4096,
+                    api_key=config["openai_api_key"],
+                )
+            try:
+                response = llm.invoke([message])
+            except Exception as retry_err:
+                return f"Translation error: {retry_err}"
+        else:
+            return f"Translation error: {e}"
+
+    return response.content.strip()
+
+
+def _process_translation():
+    log.info("Screen capture started.")
+    img = capture_screenshot()
+    if img is None:
+        log.warning("No image captured (timeout or cancelled).")
+        return
+
+    filename = f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.png"
+    image_path = os.path.join(get_images_dir(), filename)
+    img.save(image_path, "PNG")
+    log.info(f"Image saved: {image_path}")
+
+    log.info("Sending image for translation...")
+    translated_text = translate_image(image_path)
+
+    if not translated_text.startswith("Error") and not translated_text.startswith("Translation error"):
+        save_history_entry(filename, translated_text)
+        last_translation["text"] = translated_text
+        log.info(f"Translation completed ({len(translated_text)} chars).")
+        show_notification(t("notification_done_title"), t("notification_done_msg"))
+    else:
+        log.error(f"Translation error: {translated_text}")
+        show_notification(t("notification_error_title"), translated_text)
+
+
+def on_hotkey():
+    threading.Thread(target=_process_translation, daemon=True).start()
+
+
+def on_tray_click(icon, item):
+    threading.Thread(target=_process_translation, daemon=True).start()
+
+
+def on_icon_click(icon, item):
+    threading.Thread(target=show_last_translation_popup, daemon=True).start()
+
+
+def on_configure(icon, item):
+    threading.Thread(target=show_config_window, daemon=True).start()
+
+
+def on_view_history(icon, item):
+    threading.Thread(target=show_history, daemon=True).start()
+
+
+def on_quit(icon, item):
+    keyboard.unhook_all()
+    icon.stop()
+    os._exit(0)
+
+
+def get_capture_label():
+    hk = config.get("hotkey", "")
+    suffix = f"    {hk.upper()}" if hk else ""
+    return f"{t('tray_capture')}{suffix}"
+
+
+def setup_tray():
+    log.info(f"Starting Translate Screenshot. Logs at: {LOG_FILE}")
+    load_config()
+    load_locale(config.get("user_lang", DEFAULT_USER_LANG))
+    log.info(f"Config loaded. Provider: {config.get('provider')}, Model: {config.get('model')}, Language: {config.get('user_lang')}")
+    ensure_api_key()
+
+    hk = config.get("hotkey", "")
+    if hk:
+        keyboard.add_hotkey(hk, on_hotkey)
+        log.info(f"Hotkey registered: {hk}")
+
+    icon = pystray.Icon(
+        name="TranslateScreenshot",
+        icon=create_tray_icon(),
+        title="Translate Screenshot",
+        menu=pystray.Menu(
+            pystray.MenuItem(lambda _: t("tray_last_translation"), on_icon_click, default=True),
+            pystray.MenuItem(lambda _: get_capture_label(), on_tray_click),
+            pystray.MenuItem(lambda _: t("tray_history"), on_view_history),
+            pystray.MenuItem(lambda _: t("tray_config"), on_configure),
+            pystray.MenuItem(lambda _: t("tray_quit"), on_quit),
+        ),
+    )
+
+    log.info("Tray icon active. Waiting for interactions.")
+    icon.run()
+
+
+if __name__ == "__main__":
+    setup_tray()
