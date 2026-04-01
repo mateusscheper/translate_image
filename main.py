@@ -19,7 +19,8 @@ import pystray
 from winotify import Notification
 
 
-DEFAULT_HOTKEY = "ctrl+shift+t"
+DEFAULT_HOTKEY = "ctrl+shift+print screen"
+DEFAULT_HISTORY_HOTKEY = "ctrl+alt+shift+h"
 DEFAULT_MODEL = "gpt-5-mini"
 DEFAULT_PROVIDER = "openai"
 
@@ -89,6 +90,7 @@ config = {
     "provider": DEFAULT_PROVIDER,
     "openai_api_key": "",
     "hotkey": DEFAULT_HOTKEY,
+    "history_hotkey": DEFAULT_HISTORY_HOTKEY,
     "model": DEFAULT_MODEL,
     "max_history": 2000,
     "user_lang": DEFAULT_USER_LANG,
@@ -131,14 +133,18 @@ STARTUP_APP_NAME = "TranslateScreenshot"
 def get_exe_path() -> str:
     if getattr(sys, "frozen", False):
         return sys.executable
-    return os.path.abspath(sys.argv[0])
+    return ""
 
 
 def set_startup_registry(enable: bool):
+    exe = get_exe_path()
+    if not exe:
+        log.warning("Startup registry skipped: not running as a packaged executable.")
+        return
     try:
         key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_KEY, 0, winreg.KEY_SET_VALUE)
         if enable:
-            winreg.SetValueEx(key, STARTUP_APP_NAME, 0, winreg.REG_SZ, f'"{get_exe_path()}"')
+            winreg.SetValueEx(key, STARTUP_APP_NAME, 0, winreg.REG_SZ, f'"{exe}"')
         else:
             try:
                 winreg.DeleteValue(key, STARTUP_APP_NAME)
@@ -308,6 +314,7 @@ def show_last_translation_popup():
     sx = win.winfo_screenwidth() - ww - 10
     sy = win.winfo_screenheight() - wh - 50
     win.geometry(f"+{sx}+{sy}")
+    win.focus_force()
 
     def close_popup(event=None):
         try:
@@ -322,6 +329,8 @@ def show_last_translation_popup():
 
 
 def _copy_to_clipboard(text: str):
+    if not text:
+        return
     safe = text.replace("'", "''")
     try:
         result = subprocess.run(
@@ -338,97 +347,206 @@ def _copy_to_clipboard(text: str):
         log.error(f"Failed to copy to clipboard: {e}")
 
 
-def show_history():
-    history = load_history()
+_main_window = {"win": None}
+
+
+def show_main_window(initial_tab="history"):
+    if _main_window["win"] is not None:
+        try:
+            _main_window["win"].lift()
+            _main_window["win"].focus_force()
+            return
+        except tk.TclError:
+            _main_window["win"] = None
+
+    THUMB_WIDTH = 130
+    FONT = ("Segoe UI", 10)
+    FONT_BOLD = ("Segoe UI", 10, "bold")
+    FONT_SMALL = ("Segoe UI", 9)
+    COLOR_WHITE = "#ffffff"
+    COLOR_GRAY = "#f0f0f0"
 
     win = tk.Tk()
-    win.title(t("history_title"))
-    win.attributes("-topmost", True)
+    win.title(t("config_title"))
+    _main_window["win"] = win
+
+    def on_close():
+        _main_window["win"] = None
+        win.destroy()
+
+    win.protocol("WM_DELETE_WINDOW", on_close)
     set_window_icon(win)
-    win.geometry("750x550")
+    win.geometry("900x650")
+    win.minsize(700, 500)
 
-    win.bind("<Escape>", lambda e: win.destroy())
-    win.bind("<FocusOut>", lambda e: win.after(100, lambda: win.destroy() if not win.focus_get() else None))
+    notebook = ttk.Notebook(win)
+    notebook.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
 
-    if not history:
-        tk.Label(win, text=t("no_history"), font=("Segoe UI", 12)).pack(pady=20)
-        win.mainloop()
-        return
+    history_tab = tk.Frame(notebook)
+    settings_tab = tk.Frame(notebook)
+    notebook.add(history_tab, text=f"  {t('tab_history')}  ")
+    notebook.add(settings_tab, text=f"  {t('tab_settings')}  ")
 
-    FONT = ("Segoe UI", 10)
+    _thumb_refs = []
+    history_data = []
+    last_count = [0]
+    selected_entry = [None]
 
-    list_frame = tk.Frame(win)
-    list_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-
-    scrollbar = tk.Scrollbar(list_frame)
+    canvas = tk.Canvas(history_tab, bg=COLOR_WHITE, highlightthickness=0, borderwidth=0)
+    scrollbar = tk.Scrollbar(history_tab, orient=tk.VERTICAL, command=canvas.yview)
     scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-
-    canvas = tk.Canvas(list_frame, yscrollcommand=scrollbar.set)
     canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-    scrollbar.config(command=canvas.yview)
+    canvas.config(yscrollcommand=scrollbar.set)
 
-    inner_frame = tk.Frame(canvas)
-    canvas.create_window((0, 0), window=inner_frame, anchor=tk.NW)
+    inner = tk.Frame(canvas, bg=COLOR_WHITE)
+    canvas_window = canvas.create_window((0, 0), window=inner, anchor=tk.NW)
 
-    selected_idx = [None]
+    def on_canvas_configure(event):
+        canvas.itemconfig(canvas_window, width=event.width)
+    canvas.bind("<Configure>", on_canvas_configure)
 
-    def on_item_click(idx):
-        selected_idx[0] = idx
-        entry = history[len(history) - 1 - idx]
-        detail_text.config(state=tk.NORMAL)
-        detail_text.delete("1.0", tk.END)
-        detail_text.insert("1.0", entry.get("translation", ""))
-        detail_text.config(state=tk.DISABLED)
+    copy_btn_frame = tk.Frame(history_tab, bg=COLOR_WHITE)
+    copy_btn_frame.place(relx=1.0, rely=1.0, anchor="se", x=-30, y=-10)
 
-    def copy_item(idx):
-        entry = history[len(history) - 1 - idx]
-        _copy_to_clipboard(entry.get("translation", ""))
+    def copy_selected():
+        if selected_entry[0]:
+            _copy_to_clipboard(selected_entry[0].get("translation", ""))
 
-    for i, entry in enumerate(reversed(history)):
-        ts = entry.get("timestamp", "")[:19].replace("T", " ")
-        preview = entry.get("translation", "")[:70].replace("\n", " ")
+    copy_btn = tk.Button(copy_btn_frame, text=f"📋 {t('copy')}", font=FONT, command=copy_selected)
 
-        row = tk.Frame(inner_frame)
-        row.pack(fill=tk.X, padx=2, pady=1)
+    clear_btn_frame = tk.Frame(history_tab, bg=COLOR_WHITE)
+    clear_btn_frame.place(relx=0.0, rely=1.0, anchor="sw", x=10, y=-10)
 
-        lbl = tk.Label(row, text=f"[{ts}] {preview}", font=FONT, anchor=tk.W, cursor="hand2")
-        lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        lbl.bind("<Button-1>", lambda e, idx=i: on_item_click(idx))
+    def on_clear():
+        if messagebox.askyesno(t("confirm"), t("clear_history_confirm"), parent=win):
+            clear_history()
+            populate_history()
+            selected_entry[0] = None
+            copy_btn.pack_forget()
 
-        cp_btn = tk.Button(row, text="📋", font=("Segoe UI", 9), relief=tk.FLAT, cursor="hand2",
-                           command=lambda idx=i: copy_item(idx))
-        cp_btn.pack(side=tk.RIGHT, padx=(5, 0))
+    tk.Button(clear_btn_frame, text=t("clear_history"), font=FONT_SMALL, fg="red", command=on_clear).pack()
 
-    inner_frame.update_idletasks()
-    canvas.config(scrollregion=canvas.bbox("all"))
+    def select_item(entry, row_frame):
+        selected_entry[0] = entry
+        for child in inner.winfo_children():
+            orig_bg = child._orig_bg if hasattr(child, "_orig_bg") else COLOR_WHITE
+            child.config(bg=orig_bg, highlightbackground=orig_bg, highlightthickness=0)
+            for w in child.winfo_children():
+                try:
+                    w.config(bg=orig_bg)
+                except tk.TclError:
+                    pass
+        row_frame.config(highlightbackground="#4a90d9", highlightthickness=2)
+        copy_btn.pack()
 
-    detail_frame = tk.Frame(win)
-    detail_frame.pack(fill=tk.BOTH, padx=10, pady=(0, 5))
+    def load_thumbnail(image_filename):
+        img_path = os.path.join(get_images_dir(), image_filename)
+        if os.path.exists(img_path):
+            try:
+                img = Image.open(img_path)
+                ratio = THUMB_WIDTH / img.width
+                new_h = int(img.height * ratio)
+                img = img.resize((THUMB_WIDTH, new_h), Image.LANCZOS)
+                return img
+            except Exception:
+                pass
+        return None
 
-    detail_text = tk.Text(detail_frame, height=8, wrap=tk.WORD, font=FONT, state=tk.DISABLED)
-    detail_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    def populate_history():
+        _thumb_refs.clear()
+        for w in inner.winfo_children():
+            w.destroy()
 
-    def copy_detail():
-        content = detail_text.get("1.0", tk.END).strip()
-        if content:
-            _copy_to_clipboard(content)
+        history = load_history()
+        history_data.clear()
+        history_data.extend(history)
+        last_count[0] = len(history)
 
-    copy_detail_btn = tk.Button(detail_frame, text=f"📋 {t('copy')}", font=("Segoe UI", 9), command=copy_detail)
-    copy_detail_btn.pack(side=tk.RIGHT, anchor=tk.SE, padx=(5, 0), pady=(0, 5))
-
-    btn_frame = tk.Frame(win)
-    btn_frame.pack(pady=(0, 10))
-
-    def open_image():
-        if selected_idx[0] is None:
+        if not history:
+            tk.Label(inner, text=t("no_history"), font=("Segoe UI", 12), bg=COLOR_WHITE).pack(pady=40)
             return
-        idx = len(history) - 1 - selected_idx[0]
-        img_path = os.path.join(get_images_dir(), history[idx].get("image", ""))
+
+        for i, entry in enumerate(reversed(history)):
+            bg = COLOR_WHITE if i % 2 == 0 else COLOR_GRAY
+            ts = entry.get("timestamp", "")[:19].replace("T", " ")
+            text = entry.get("translation", "")
+
+            row = tk.Frame(inner, bg=bg, highlightthickness=0)
+            row._orig_bg = bg
+            row.pack(fill=tk.X, padx=0, pady=0)
+
+            text_frame = tk.Frame(row, bg=bg)
+            text_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=10, pady=8)
+
+            date_lbl = tk.Label(text_frame, text=ts, font=FONT_BOLD, bg=bg, anchor=tk.W, fg="#555")
+            date_lbl.pack(fill=tk.X)
+
+            content_lbl = tk.Label(text_frame, text=text, font=FONT, bg=bg, anchor=tk.NW,
+                                   justify=tk.LEFT, wraplength=550)
+            content_lbl.pack(fill=tk.X)
+
+            thumb_frame = tk.Frame(row, bg=bg, width=THUMB_WIDTH + 10)
+            thumb_frame.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 10), pady=0)
+            thumb_frame.pack_propagate(False)
+
+            pil_img = load_thumbnail(entry.get("image", ""))
+            if pil_img:
+                from PIL import ImageTk
+                tk_img = ImageTk.PhotoImage(pil_img, master=win)
+                _thumb_refs.append(tk_img)
+                img_lbl = tk.Label(thumb_frame, image=tk_img, bg=bg, cursor="hand2")
+                img_lbl.pack(fill=tk.BOTH, expand=True)
+                img_lbl.bind("<Button-1>", lambda e, ent=entry: open_image_file(ent))
+            else:
+                tk.Label(thumb_frame, text="—", bg=bg, fg="#aaa").pack(expand=True)
+
+            for widget in [row, text_frame, date_lbl, content_lbl]:
+                widget.bind("<Button-1>", lambda e, ent=entry, rf=row: select_item(ent, rf))
+
+        inner.update_idletasks()
+        canvas.config(scrollregion=canvas.bbox("all"))
+
+    def open_image_file(entry):
+        img_path = os.path.join(get_images_dir(), entry.get("image", ""))
         if os.path.exists(img_path):
             os.startfile(img_path)
 
-    tk.Button(btn_frame, text=t("open_image"), command=open_image, font=FONT).pack(side=tk.LEFT, padx=5)
-    tk.Button(btn_frame, text=t("close"), command=win.destroy, font=FONT).pack(side=tk.LEFT, padx=5)
+    def check_for_updates():
+        try:
+            current = load_history()
+            if len(current) != last_count[0]:
+                populate_history()
+            win.after(2000, check_for_updates)
+        except tk.TclError:
+            pass
+
+    def on_mousewheel(event):
+        canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    def _bind_mousewheel(event):
+        canvas.bind_all("<MouseWheel>", on_mousewheel)
+
+    def _unbind_mousewheel(event):
+        canvas.unbind_all("<MouseWheel>")
+
+    canvas.bind("<Enter>", _bind_mousewheel)
+    canvas.bind("<Leave>", _unbind_mousewheel)
+
+    populate_history()
+
+    _build_settings_tab(settings_tab, win)
+
+    if initial_tab == "settings":
+        notebook.select(settings_tab)
+
+    win.after(2000, check_for_updates)
+
+    win.update_idletasks()
+    w, h = win.winfo_width(), win.winfo_height()
+    x = (win.winfo_screenwidth() - w) // 2
+    y = (win.winfo_screenheight() - h) // 2
+    win.geometry(f"+{x}+{y}")
+    win.focus_force()
 
     win.mainloop()
 
@@ -436,7 +554,6 @@ def show_history():
 def prompt_api_key_on_error(error_detail: str) -> str | None:
     win = tk.Tk()
     win.title(t("api_error_title"))
-    win.attributes("-topmost", True)
     set_window_icon(win)
     win.resizable(False, False)
 
@@ -480,6 +597,7 @@ def prompt_api_key_on_error(error_detail: str) -> str | None:
     x = (win.winfo_screenwidth() - w) // 2
     y = (win.winfo_screenheight() - h) // 2
     win.geometry(f"+{x}+{y}")
+    win.focus_force()
 
     win.mainloop()
     return result["key"]
@@ -488,7 +606,6 @@ def prompt_api_key_on_error(error_detail: str) -> str | None:
 def show_first_run_config() -> str | None:
     win = tk.Tk()
     win.title(t("first_run_title"))
-    win.attributes("-topmost", True)
     set_window_icon(win)
     win.resizable(False, False)
 
@@ -544,6 +661,7 @@ def show_first_run_config() -> str | None:
     x = (win.winfo_screenwidth() - w) // 2
     y = (win.winfo_screenheight() - h) // 2
     win.geometry(f"+{x}+{y}")
+    win.focus_force()
 
     win.mainloop()
     return result["key"]
@@ -562,7 +680,6 @@ def show_tutorial():
 
     win = tk.Tk()
     win.title(t("tutorial_title"))
-    win.attributes("-topmost", True)
     set_window_icon(win)
     win.resizable(False, False)
 
@@ -622,6 +739,7 @@ def show_tutorial():
     x = (win.winfo_screenwidth() - w) // 2
     y = (win.winfo_screenheight() - h) // 2
     win.geometry(f"+{x}+{y}")
+    win.focus_force()
 
     win.mainloop()
     return result["completed"]
@@ -632,34 +750,61 @@ def show_language_selection():
 
     win = tk.Tk()
     win.title("Translate Screenshot")
-    win.attributes("-topmost", True)
     set_window_icon(win)
     win.resizable(False, False)
 
     FONT = ("Segoe UI", 10)
+    FONT_SMALL = ("Segoe UI", 9)
 
-    tk.Label(win, text=t("select_languages_title"), font=("Segoe UI", 14, "bold")).pack(padx=30, pady=(20, 2))
-    tk.Label(win, text=t("select_languages_desc"), font=FONT, fg="gray").pack(padx=30, pady=(0, 15))
+    title_label = tk.Label(win, text=t("select_languages_title"), font=("Segoe UI", 14, "bold"))
+    title_label.pack(padx=30, pady=(20, 2))
+    desc_label = tk.Label(win, text=t("select_languages_desc"), font=FONT, fg="gray")
+    desc_label.pack(padx=30, pady=(0, 15))
 
     lang_labels = list(LANGUAGES.values())
 
-    tk.Label(win, text=t("your_language"), font=FONT).pack(padx=20, anchor=tk.W)
+    user_lang_label = tk.Label(win, text=t("your_language"), font=FONT)
+    user_lang_label.pack(padx=20, anchor=tk.W)
+    user_hint_label = tk.Label(win, text=t("your_language_hint"), font=FONT_SMALL, fg="gray", wraplength=380, justify=tk.LEFT)
+    user_hint_label.pack(padx=20, anchor=tk.W)
     user_var = tk.StringVar(value=LANGUAGES.get(DEFAULT_USER_LANG))
     user_combo = ttk.Combobox(win, textvariable=user_var, values=lang_labels, state="readonly", width=40)
     user_combo.pack(padx=20, pady=(0, 10))
 
-    tk.Label(win, text=t("translate_to"), font=FONT).pack(padx=20, anchor=tk.W)
+    target_lang_label = tk.Label(win, text=t("translate_to"), font=FONT)
+    target_lang_label.pack(padx=20, anchor=tk.W)
+    target_hint_label = tk.Label(win, text=t("translate_to_hint"), font=FONT_SMALL, fg="gray", wraplength=380, justify=tk.LEFT)
+    target_hint_label.pack(padx=20, anchor=tk.W)
     target_var = tk.StringVar(value=LANGUAGES.get(DEFAULT_TARGET_LANG))
     target_combo = ttk.Combobox(win, textvariable=target_var, values=lang_labels, state="readonly", width=40)
     target_combo.pack(padx=20, pady=(0, 10))
 
-    error_label = tk.Label(win, text="", font=("Segoe UI", 9), fg="red")
-    error_label.pack(padx=20)
+    change_hint_label = tk.Label(win, text=t("languages_change_hint"), font=FONT_SMALL, fg="gray", wraplength=380, justify=tk.LEFT)
+    change_hint_label.pack(padx=20, pady=(0, 5))
+
+    continue_btn = tk.Button(win, text=t("continue"), font=FONT)
+    continue_btn.pack(pady=(5, 20))
+
+    def refresh_ui():
+        title_label.config(text=t("select_languages_title"))
+        desc_label.config(text=t("select_languages_desc"))
+        user_lang_label.config(text=t("your_language"))
+        user_hint_label.config(text=t("your_language_hint"))
+        target_lang_label.config(text=t("translate_to"))
+        target_hint_label.config(text=t("translate_to_hint"))
+        change_hint_label.config(text=t("languages_change_hint"))
+        continue_btn.config(text=t("continue"))
+
+    def on_user_lang_change(*_):
+        for k, v in LANGUAGES.items():
+            if v == user_var.get():
+                load_locale(k)
+                refresh_ui()
+                break
+
+    user_combo.bind("<<ComboboxSelected>>", on_user_lang_change)
 
     def on_save():
-        if user_var.get() == target_var.get():
-            error_label.config(text=t("languages_must_differ"))
-            return
         for k, v in LANGUAGES.items():
             if v == user_var.get():
                 config["user_lang"] = k
@@ -669,13 +814,14 @@ def show_language_selection():
         load_locale(config["user_lang"])
         win.destroy()
 
-    tk.Button(win, text=t("continue"), command=on_save, font=FONT).pack(pady=(5, 20))
+    continue_btn.config(command=on_save)
 
     win.update_idletasks()
     w, h = win.winfo_width(), win.winfo_height()
     x = (win.winfo_screenwidth() - w) // 2
     y = (win.winfo_screenheight() - h) // 2
     win.geometry(f"+{x}+{y}")
+    win.focus_force()
 
     win.mainloop()
 
@@ -699,16 +845,57 @@ def ensure_api_key() -> str:
 
 
 def show_config_window():
-    win = tk.Tk()
-    win.title(t("config_title"))
-    win.attributes("-topmost", True)
-    set_window_icon(win)
-    win.resizable(False, False)
+    show_main_window(initial_tab="settings")
 
+
+def show_history():
+    show_main_window(initial_tab="history")
+
+
+def _build_settings_tab(settings_tab, win):
     PAD = {"padx": 15, "pady": (10, 5)}
     FONT = ("Segoe UI", 10)
     FONT_BOLD = ("Segoe UI", 10, "bold")
     FONT_SMALL = ("Segoe UI", 9)
+
+    settings_canvas = tk.Canvas(settings_tab, highlightthickness=0, borderwidth=0)
+    settings_scroll = tk.Scrollbar(settings_tab, orient=tk.VERTICAL, command=settings_canvas.yview)
+    settings_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+    settings_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    settings_canvas.config(yscrollcommand=settings_scroll.set)
+
+    settings_inner = tk.Frame(settings_canvas, highlightthickness=0)
+    settings_canvas_window = settings_canvas.create_window((0, 0), window=settings_inner, anchor=tk.NW)
+
+    def on_settings_canvas_configure(event):
+        settings_canvas.itemconfig(settings_canvas_window, width=event.width)
+        _relayout_fieldsets(event.width)
+    settings_canvas.bind("<Configure>", on_settings_canvas_configure)
+
+    _fieldsets = []
+    GRID_BREAKPOINT = 1080
+
+    def _relayout_fieldsets(width=None):
+        if width is None:
+            width = settings_canvas.winfo_width()
+        for fs in _fieldsets:
+            fs.grid_forget()
+        if width >= GRID_BREAKPOINT:
+            for i, fs in enumerate(_fieldsets):
+                row = i // 2
+                col = i % 2
+                fs.grid(row=row, column=col, sticky="nsew", padx=8, pady=5)
+            cols = 2
+        else:
+            for i, fs in enumerate(_fieldsets):
+                fs.grid(row=i, column=0, sticky="nsew", padx=8, pady=5)
+            cols = 1
+        for c in range(cols):
+            settings_inner.columnconfigure(c, weight=1, uniform="fs")
+        if cols == 1:
+            settings_inner.columnconfigure(1, weight=0, uniform="")
+        settings_inner.update_idletasks()
+        settings_canvas.config(scrollregion=settings_canvas.bbox("all"))
 
     def mask_api_key(key: str) -> str:
         if not key:
@@ -722,8 +909,8 @@ def show_config_window():
             return prefix + rest
         return prefix + "*" * (len(rest) - 5) + rest[-5:]
 
-    fs_api = tk.LabelFrame(win, text=t("provider_and_api"), font=FONT_BOLD)
-    fs_api.pack(fill=tk.X, **PAD)
+    fs_api = tk.LabelFrame(settings_inner, text=t("provider_and_api"), font=FONT_BOLD)
+    _fieldsets.append(fs_api)
 
     provider_row = tk.Frame(fs_api)
     provider_row.pack(padx=10, pady=(10, 5), fill=tk.X)
@@ -795,8 +982,8 @@ def show_config_window():
 
     tk.Button(fs_api, text=t("save"), command=save_api_key, font=FONT).pack(pady=(0, 10))
 
-    fs_hotkey = tk.LabelFrame(win, text=t("hotkey_fieldset"), font=FONT_BOLD)
-    fs_hotkey.pack(fill=tk.X, **PAD)
+    fs_hotkey = tk.LabelFrame(settings_inner, text=t("hotkey_fieldset"), font=FONT_BOLD)
+    _fieldsets.append(fs_hotkey)
 
     hotkey_row = tk.Frame(fs_hotkey)
     hotkey_row.pack(padx=10, pady=10, fill=tk.X)
@@ -817,54 +1004,146 @@ def show_config_window():
         sx = (modal.winfo_screenwidth() - 380) // 2
         sy = (modal.winfo_screenheight() - 180) // 2
         modal.geometry(f"+{sx}+{sy}")
+        modal.focus_force()
 
         tk.Label(modal, text=t("press_new_hotkey"), font=FONT).pack(pady=(15, 5))
         modal_hotkey_var = tk.StringVar(value=t("waiting"))
         tk.Label(modal, textvariable=modal_hotkey_var, font=("Segoe UI", 14, "bold"), fg="#1e78dc").pack(pady=5)
         tk.Label(modal, text=t("remove_hotkey_hint"), font=FONT_SMALL, fg="gray").pack(pady=(0, 5))
 
-        captured = {"combo": None}
+        captured = {"combo": None, "hook": None}
 
-        def on_modal_key(event):
-            key = event.keysym.lower()
-            if key in ("delete", "backspace"):
+        def on_keyboard_event(event):
+            if event.event_type != "down":
+                return
+            name = event.name.lower()
+            if name in ("delete", "backspace"):
                 modal_hotkey_var.set(t("no_hotkey"))
                 captured["combo"] = ""
                 return
-            parts = []
-            if event.state & 0x4: parts.append("ctrl")
-            if event.state & 0x1: parts.append("shift")
-            if event.state & 0x20000: parts.append("alt")
-            if key not in ("control_l", "control_r", "shift_l", "shift_r", "alt_l", "alt_r"):
-                parts.append(key)
-            if len(parts) >= 2:
-                combo = "+".join(parts)
+            modifiers = []
+            if keyboard.is_pressed("ctrl"):
+                modifiers.append("ctrl")
+            if keyboard.is_pressed("shift"):
+                modifiers.append("shift")
+            if keyboard.is_pressed("alt"):
+                modifiers.append("alt")
+            if name not in ("ctrl", "left ctrl", "right ctrl", "shift", "left shift", "right shift",
+                            "alt", "left alt", "right alt"):
+                modifiers.append(name)
+            if len(modifiers) >= 2:
+                combo = "+".join(modifiers)
                 modal_hotkey_var.set(combo.upper())
                 captured["combo"] = combo
 
+        captured["hook"] = keyboard.hook(on_keyboard_event)
+
         def save_modal_hotkey():
+            if captured["hook"]:
+                keyboard.unhook(captured["hook"])
             if captured["combo"] is None:
                 modal.destroy()
                 return
             old = config.get("hotkey", "")
             if old:
-                try: keyboard.remove_hotkey(on_hotkey)
-                except (KeyError, ValueError): pass
+                unregister_hotkey()
             config["hotkey"] = captured["combo"]
             save_config()
             if captured["combo"]:
-                keyboard.add_hotkey(config["hotkey"], on_hotkey)
-            modal.destroy()
+                register_hotkey()
             new_display = config["hotkey"].upper() if config["hotkey"] else t("no_hotkey")
-            messagebox.showinfo(t("success"), t("hotkey_changed", hotkey=new_display), parent=win)
+            modal.destroy()
 
-        modal.bind("<Key>", on_modal_key)
+        def on_modal_close():
+            if captured["hook"]:
+                keyboard.unhook(captured["hook"])
+            modal.destroy()
+
+        modal.protocol("WM_DELETE_WINDOW", on_modal_close)
+
+        modal.bind("<Key>", lambda e: None)
         tk.Button(modal, text=t("save"), command=save_modal_hotkey, font=FONT).pack(pady=5)
 
     tk.Button(hotkey_row, text=t("change"), command=open_hotkey_modal, font=FONT).pack(side=tk.RIGHT)
 
-    fs_hist = tk.LabelFrame(win, text=t("history_fieldset"), font=FONT_BOLD)
-    fs_hist.pack(fill=tk.X, **PAD)
+    hist_hotkey_row = tk.Frame(fs_hotkey)
+    hist_hotkey_row.pack(padx=10, pady=(5, 10), fill=tk.X)
+    current_hist_hk = config.get("history_hotkey", "")
+    hist_hk_display = current_hist_hk.upper() if current_hist_hk else t("no_hotkey")
+    tk.Label(hist_hotkey_row, text=t("history_hotkey_label", hotkey=hist_hk_display), font=FONT).pack(side=tk.LEFT)
+
+    def open_history_hotkey_modal():
+        modal = tk.Toplevel(win)
+        modal.title(t("change_hotkey_title"))
+        modal.attributes("-topmost", True)
+        set_window_icon(modal)
+        modal.resizable(False, False)
+        modal.geometry("380x180")
+        modal.grab_set()
+
+        modal.update_idletasks()
+        sx = (modal.winfo_screenwidth() - 380) // 2
+        sy = (modal.winfo_screenheight() - 180) // 2
+        modal.geometry(f"+{sx}+{sy}")
+        modal.focus_force()
+
+        tk.Label(modal, text=t("press_new_hotkey"), font=FONT).pack(pady=(15, 5))
+        modal_hk_var = tk.StringVar(value=t("waiting"))
+        tk.Label(modal, textvariable=modal_hk_var, font=("Segoe UI", 14, "bold"), fg="#1e78dc").pack(pady=5)
+        tk.Label(modal, text=t("remove_hotkey_hint"), font=FONT_SMALL, fg="gray").pack(pady=(0, 5))
+
+        captured = {"combo": None, "hook": None}
+
+        def on_kb_event(event):
+            if event.event_type != "down":
+                return
+            name = event.name.lower()
+            if name in ("delete", "backspace"):
+                modal_hk_var.set(t("no_hotkey"))
+                captured["combo"] = ""
+                return
+            modifiers = []
+            if keyboard.is_pressed("ctrl"):
+                modifiers.append("ctrl")
+            if keyboard.is_pressed("shift"):
+                modifiers.append("shift")
+            if keyboard.is_pressed("alt"):
+                modifiers.append("alt")
+            if name not in ("ctrl", "left ctrl", "right ctrl", "shift", "left shift", "right shift",
+                            "alt", "left alt", "right alt"):
+                modifiers.append(name)
+            if len(modifiers) >= 2:
+                combo = "+".join(modifiers)
+                modal_hk_var.set(combo.upper())
+                captured["combo"] = combo
+
+        captured["hook"] = keyboard.hook(on_kb_event)
+
+        def save_hist_hotkey():
+            if captured["hook"]:
+                keyboard.unhook(captured["hook"])
+            if captured["combo"] is None:
+                modal.destroy()
+                return
+            unregister_hotkey()
+            config["history_hotkey"] = captured["combo"]
+            save_config()
+            register_hotkey()
+            modal.destroy()
+
+        def on_close():
+            if captured["hook"]:
+                keyboard.unhook(captured["hook"])
+            modal.destroy()
+
+        modal.protocol("WM_DELETE_WINDOW", on_close)
+        modal.bind("<Key>", lambda e: None)
+        tk.Button(modal, text=t("save"), command=save_hist_hotkey, font=FONT).pack(pady=5)
+
+    tk.Button(hist_hotkey_row, text=t("change"), command=open_history_hotkey_modal, font=FONT).pack(side=tk.RIGHT)
+
+    fs_hist = tk.LabelFrame(settings_inner, text=t("history_fieldset"), font=FONT_BOLD)
+    _fieldsets.append(fs_hist)
 
     row_frame = tk.Frame(fs_hist)
     row_frame.pack(padx=10, pady=(10, 0), fill=tk.X)
@@ -903,8 +1182,8 @@ def show_config_window():
     tk.Button(btn_frame, text=t("clear_history"), command=on_clear_history, font=FONT, fg="red").pack(side=tk.LEFT, padx=5)
     tk.Button(btn_frame, text=t("view_files"), command=on_open_history_files, font=FONT).pack(side=tk.LEFT, padx=5)
 
-    fs_logs = tk.LabelFrame(win, text=t("logs_fieldset"), font=FONT_BOLD)
-    fs_logs.pack(fill=tk.X, **PAD)
+    fs_logs = tk.LabelFrame(settings_inner, text=t("logs_fieldset"), font=FONT_BOLD)
+    _fieldsets.append(fs_logs)
 
     log_row = tk.Frame(fs_logs)
     log_row.pack(padx=10, pady=10, fill=tk.X)
@@ -916,8 +1195,8 @@ def show_config_window():
 
     tk.Button(log_row, text=t("view_logs"), command=open_log_file, font=FONT).pack(side=tk.RIGHT, padx=(10, 0))
 
-    fs_startup = tk.LabelFrame(win, text=t("startup_fieldset"), font=FONT_BOLD)
-    fs_startup.pack(fill=tk.X, **PAD)
+    fs_startup = tk.LabelFrame(settings_inner, text=t("startup_fieldset"), font=FONT_BOLD)
+    _fieldsets.append(fs_startup)
 
     startup_var = tk.BooleanVar(value=config.get("startup_with_windows", True))
 
@@ -933,13 +1212,7 @@ def show_config_window():
 
     tk.Button(startup_row, text=t("save"), command=save_startup, font=FONT).pack(side=tk.RIGHT)
 
-    win.update_idletasks()
-    w, h = win.winfo_width(), win.winfo_height()
-    x = (win.winfo_screenwidth() - w) // 2
-    y = (win.winfo_screenheight() - h) // 2
-    win.geometry(f"+{x}+{y}")
-
-    win.mainloop()
+    _relayout_fieldsets()
 
 
 def clear_clipboard():
@@ -1018,17 +1291,27 @@ def translate_image(image_path: str) -> str:
     return response.content.strip()
 
 
+_capturing = threading.Lock()
+
+
 def _process_translation():
-    log.info("Screen capture started.")
-    img = capture_screenshot()
-    if img is None:
-        log.warning("No image captured (timeout or cancelled).")
+    if not _capturing.acquire(blocking=False):
+        log.info("Capture already in progress, ignoring.")
         return
 
-    filename = f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.png"
-    image_path = os.path.join(get_images_dir(), filename)
-    img.save(image_path, "PNG")
-    log.info(f"Image saved: {image_path}")
+    try:
+        log.info("Screen capture started.")
+        img = capture_screenshot()
+        if img is None:
+            log.warning("No image captured (timeout or cancelled).")
+            return
+
+        filename = f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.png"
+        image_path = os.path.join(get_images_dir(), filename)
+        img.save(image_path, "PNG")
+        log.info(f"Image saved: {image_path}")
+    finally:
+        _capturing.release()
 
     log.info("Sending image for translation...")
     translated_text = translate_image(image_path)
@@ -1043,8 +1326,79 @@ def _process_translation():
         show_notification(t("notification_error_title"), translated_text)
 
 
+_hotkey_hook = {"ref": None}
+_pressed_keys = set()
+
+
+def _parse_hotkey_parts(hotkey_str: str) -> set:
+    return set(p.strip().lower() for p in hotkey_str.split("+") if p.strip())
+
+
+_KEY_ALIASES = {
+    "left ctrl": "ctrl", "right ctrl": "ctrl",
+    "left shift": "shift", "right shift": "shift",
+    "left alt": "alt", "right alt": "alt",
+}
+
+
+def _normalize_key_name(name: str) -> str:
+    return _KEY_ALIASES.get(name.lower(), name.lower())
+
+
+def _on_global_key(event):
+    name = _normalize_key_name(event.name)
+
+    if event.event_type == "down":
+        _pressed_keys.add(name)
+
+        hk = config.get("hotkey", "")
+        if hk:
+            parts = _parse_hotkey_parts(hk)
+            if parts and parts.issubset(_pressed_keys):
+                _pressed_keys.clear()
+                on_hotkey()
+                return
+
+        hk2 = config.get("history_hotkey", "")
+        if hk2:
+            parts2 = _parse_hotkey_parts(hk2)
+            if parts2 and parts2.issubset(_pressed_keys):
+                _pressed_keys.clear()
+                on_history_hotkey()
+                return
+
+    elif event.event_type == "up":
+        _pressed_keys.discard(name)
+
+
+def register_hotkey():
+    if _hotkey_hook["ref"]:
+        keyboard.unhook(_hotkey_hook["ref"])
+        _hotkey_hook["ref"] = None
+    hk = config.get("hotkey", "")
+    hk2 = config.get("history_hotkey", "")
+    if hk or hk2:
+        _pressed_keys.clear()
+        _hotkey_hook["ref"] = keyboard.hook(_on_global_key)
+        if hk:
+            log.info(f"Capture hotkey registered: {hk}")
+        if hk2:
+            log.info(f"History hotkey registered: {hk2}")
+
+
+def unregister_hotkey():
+    if _hotkey_hook["ref"]:
+        keyboard.unhook(_hotkey_hook["ref"])
+        _hotkey_hook["ref"] = None
+    _pressed_keys.clear()
+
+
 def on_hotkey():
     threading.Thread(target=_process_translation, daemon=True).start()
+
+
+def on_history_hotkey():
+    threading.Thread(target=show_history, daemon=True).start()
 
 
 def on_tray_click(icon, item):
@@ -1052,18 +1406,15 @@ def on_tray_click(icon, item):
 
 
 def on_icon_click(icon, item):
-    threading.Thread(target=show_last_translation_popup, daemon=True).start()
+    threading.Thread(target=show_history, daemon=True).start()
 
 
 def on_configure(icon, item):
     threading.Thread(target=show_config_window, daemon=True).start()
 
 
-def on_view_history(icon, item):
-    threading.Thread(target=show_history, daemon=True).start()
-
-
 def on_quit(icon, item):
+    unregister_hotkey()
     keyboard.unhook_all()
     icon.stop()
     os._exit(0)
@@ -1084,9 +1435,9 @@ def setup_tray():
     ensure_api_key()
 
     hk = config.get("hotkey", "")
-    if hk:
-        keyboard.add_hotkey(hk, on_hotkey)
-        log.info(f"Hotkey registered: {hk}")
+    hk2 = config.get("history_hotkey", "")
+    if hk or hk2:
+        register_hotkey()
 
     icon = pystray.Icon(
         name="TranslateScreenshot",
@@ -1095,7 +1446,6 @@ def setup_tray():
         menu=pystray.Menu(
             pystray.MenuItem(lambda _: t("tray_last_translation"), on_icon_click, default=True),
             pystray.MenuItem(lambda _: get_capture_label(), on_tray_click),
-            pystray.MenuItem(lambda _: t("tray_history"), on_view_history),
             pystray.MenuItem(lambda _: t("tray_config"), on_configure),
             pystray.MenuItem(lambda _: t("tray_quit"), on_quit),
         ),

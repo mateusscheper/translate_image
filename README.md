@@ -22,12 +22,13 @@ Translate Screenshot is a lightweight Windows tray application that lets you sel
 
 ### Key features
 
-- **Screen capture** — trigger with a configurable hotkey (default `Ctrl+Shift+T`)
-- **AI-powered translation** — uses vision-capable models (e.g. GPT) via OpenAI API
+- **Screen capture** — trigger with a configurable hotkey (default `Ctrl+Shift+Print Screen`)
+- **AI-powered translation** — uses vision-capable models (e.g. GPT-5-mini) via OpenAI API
 - **System tray** — runs quietly in the background with quick access to all features
-- **Translation history** — all translations are saved locally with the captured images
+- **Translation history** — all translations are saved locally with the captured images; open with a dedicated hotkey (default `Ctrl+Alt+Shift+H`)
 - **Windows notifications** — get notified when a translation is ready
-- **Configurable** — change hotkey, API key, AI model and provider from the settings window
+- **Configurable** — change hotkeys, API key, AI model, provider and startup behavior from the settings window
+- **Start with Windows** — optionally launch at login via Windows registry (enabled by default)
 - **Multi-language UI** — interface available in 18 languages
 
 ### Supported UI languages
@@ -93,7 +94,7 @@ This installs dependencies and creates a portable `dist/TranslateScreenshot.exe`
 python setup.py --dev
 ```
 
-Kills any running instance, rebuilds the executable, and launches the app in the background.
+Kills any running instance, cleans local data (`.config`, `.history`, `.images/`), rebuilds the executable, and launches the app in the background.
 
 ---
 
@@ -105,7 +106,7 @@ On first launch, the app will prompt you to:
 2. **Enter your API key** and choose the AI model
 3. **Walk through a quick tutorial** explaining how the app works
 
-All settings are stored locally in `%LOCALAPPDATA%/TranslateScreenshot/.config` and can be changed anytime by right-clicking the tray icon → **Settings**.
+All settings are stored locally in the application directory (`.config` file) and can be changed anytime by right-clicking the tray icon → **Settings**. Logs are stored separately at `%LOCALAPPDATA%/TranslateScreenshot/app.log`.
 
 ### Available settings
 
@@ -113,20 +114,23 @@ All settings are stored locally in `%LOCALAPPDATA%/TranslateScreenshot/.config` 
 |---|---|
 | Provider | AI provider (currently OpenAI) |
 | API Key | Your provider API key |
-| Model | AI model name (must support image analysis) |
-| Hotkey | Keyboard shortcut to trigger capture (default: `Ctrl+Shift+T`) |
-| Max history | Number of translations to keep (`-1` = unlimited, `0` = disabled) |
+| Model | AI model name (must support image analysis, default: `gpt-5-mini`) |
+| Capture Hotkey | Keyboard shortcut to trigger capture (default: `Ctrl+Shift+Print Screen`) |
+| History Hotkey | Keyboard shortcut to open history window (default: `Ctrl+Alt+Shift+H`) |
+| Max history | Number of translations to keep (default: `2000`, `-1` = unlimited, `0` = disabled) |
+| Start with Windows | Launch the app automatically at login (default: enabled) |
 
 ---
 
 ## Usage
 
-1. Press the configured hotkey (default `Ctrl+Shift+T`)
+1. Press the configured hotkey (default `Ctrl+Shift+Print Screen`)
 2. Select the screen area you want to translate (Windows Snipping Tool opens)
 3. Wait 10–30 seconds for the AI to process the image
 4. A Windows notification appears when the translation is ready
-5. Left-click the tray icon to view the latest translation
-6. Right-click the tray icon for history, settings, or to quit
+5. Left-click the tray icon to view the translation history
+6. Right-click the tray icon for capture, settings, or to quit
+7. Use `Ctrl+Alt+Shift+H` to quickly open the history window
 
 ---
 
@@ -143,6 +147,9 @@ translate-screenshot/
 │   ├── pt-br.json
 │   ├── es.json
 │   └── ...
+├── .config              # User settings (auto-generated)
+├── .history             # Translation history (auto-generated)
+├── .images/             # Captured screenshots (auto-generated)
 ├── .gitignore
 └── README.md
 ```
@@ -205,7 +212,7 @@ Logs are stored at:
 %LOCALAPPDATA%/TranslateScreenshot/app.log
 ```
 
-You can also access them from the tray icon → **Settings** → **View Logs**.
+Access them from the tray icon → **Settings** → **View Logs**.
 
 ---
 

@@ -9,6 +9,8 @@ Usage:
 
 import subprocess
 import sys
+import os
+import shutil
 
 APP_NAME = "TranslateScreenshot"
 ENTRY = "main.py"
@@ -53,6 +55,20 @@ def kill_app():
                         capture_output=True)
 
 
+def clean_data():
+    print("[*] Cleaning app data...")
+    base = os.path.dirname(os.path.abspath(__file__))
+    for name in [".config", ".history"]:
+        path = os.path.join(base, name)
+        if os.path.isfile(path):
+            os.remove(path)
+            print(f"    Removed {name}")
+    images_dir = os.path.join(base, ".images")
+    if os.path.isdir(images_dir):
+        shutil.rmtree(images_dir)
+        print("    Removed .images/")
+
+
 def main():
     args = sys.argv[1:]
 
@@ -63,6 +79,7 @@ def main():
         build()
     elif "--dev" in args:
         kill_app()
+        clean_data()
         install_deps()
         build()
         print(f"[*] Starting {ENTRY} in background...")
